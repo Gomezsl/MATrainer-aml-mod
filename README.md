@@ -1,7 +1,12 @@
-# MATrainer Android — v0.1.0-beta
+# MATrainer Android — v0.1.1-beta
 
 MA Trainer 7.0 (CLEO, de M. Akmarullah) reescrito como plugin `.so` AML
 táctil para GTA SA Android 2.10 (arm64). Menú ImGui en partida, sin CLEO.
+
+**v0.1.1:** táctil corregido (el mapeo de `AND_TouchEvent` estaba al revés:
+type 2 = pulsar, 3 = mover, 1/4 = soltar, como en ARCX/VHudRadio), botón
+MA y panel siempre visibles (ya no dependen de que el tick detecte a CJ),
+letra y botones más grandes.
 
 **Crédito:** el MA Trainer 7.0 original es de **M. Akmarullah**.
 Publicar esta adaptación requiere su permiso. Uso personal por ahora.
