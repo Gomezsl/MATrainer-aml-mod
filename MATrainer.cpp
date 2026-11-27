@@ -1,5 +1,12 @@
 // MATrainer.cpp - MA Trainer 7.0 (CLEO, M. Akmarullah) como plugin .so AML
-// tactil para GTA SA Android 2.10 (arm64), 0.1.0-beta.
+// tactil para GTA SA Android 2.10 (arm64), 0.1.1-beta.
+// v0.1.1: táctil corregido (el mapeo de AND_TouchEvent estaba al revés:
+//   el log real de ARCX/VHudRadio es type=2 pulsar, 3 mover, 1/4 soltar;
+//   v0.1.0 usaba 1=pulsar, 2=soltar, así que ImGui recibía bajar al soltar
+//   y soltar al bajar: los botones a veces no respondían). Además el botón
+//   MA y el panel ya no dependen de que el tick detecte a CJ (g_inGame):
+//   se dibujan siempre que no esté cargando, y los toques se encolan
+//   siempre. Letra y botones más grandes (escala mínima 1.5).
 // Reescritura desde cero en C++ (NO es una conversion del .csa: el .csa es
 // bytecode compilado sin fuente). Base de implementacion: el esqueleto ImGui + AML probado en 2.10
 // (patron ImGui + AML + hooks probado en 2.10) y VHudRadio (pausa con
@@ -39,9 +46,9 @@
 #include "imgui.h"
 #include "imgui_impl_opengl3.h"
 
-MYMODCFG(net.hunter09.matrainer, MATrainer Android, 0.1.0-beta, Hunter09)
+MYMODCFG(net.hunter09.matrainer, MATrainer Android, 0.1.1-beta, Hunter09)
 NEEDGAME(com.rockstargames.gtasa)
-#define MATRAINER_VERSION "0.1.0-beta"
+#define MATRAINER_VERSION "0.1.1-beta"
 
 // ---- log: MATrainerLog.txt junto al .ini (en MATrainer/) ----
 static std::string g_logPath;
@@ -227,7 +234,11 @@ static int  g_touchCount = 0;
 static ImFont* g_fontTitle = nullptr;
 static ImFont* g_fontUI = nullptr;
 static float g_scale = 1.0f;
-struct TouchEv { int kind; float x, y; };  // kind: 0 = mover, 1 = pulsar, 2 = soltar
+static float g_lastW = 0, g_lastH = 0;   // superficie EGL del último cuadro (para el rect del botón MA)
+static float g_panelX = 0, g_panelY = 0, g_panelW = 0, g_panelH = 0;  // rect del panel del último cuadro
+static bool g_touchOwned = false;        // el toque actual es del botón MA o del panel (el juego no lo ve)
+static int g_touchLogCount = 0;          // primeros toques registrados (prueba del mapeo)
+struct TouchEv { int kind; float x, y; };  // kind: 0 = posicion, 1 = pulsar, 2 = soltar (patrón ARCX/VHudRadio)
 static std::vector<TouchEv> g_evs;
 static std::mutex g_inMtx;
 
@@ -608,29 +619,52 @@ static void CClock_Update_hook() {
     TickGame();  // hilo del juego: pendientes + toggles + pausa
 }
 static uintptr_t Touch_hook(int type, int idx, int x, int y) {
-    // type: 0 = mover, 1 = pulsar, 2 = soltar (patron VHudRadio).
-    if (type == 1) g_touchCount++;
-    if (g_enabled && g_inGame) {
-        std::lock_guard<std::mutex> lk(g_inMtx);
-        if (g_evs.size() < 64) g_evs.push_back({type, (float)x, (float)y});
+    // AND_TouchEvent, mapeo REAL (log de ARCX y VHudRadio, probado en el
+    // teléfono de Daniel): type 2 = pulsar, 3 = mover, 1/4 = soltar.
+    // v0.1.0 lo tenía al revés (1=pulsar, 2=soltar) y por eso el táctil
+    // fallaba a veces: ImGui recibía el bajar al soltar y viceversa.
+    if (g_touchLogCount < 30) { g_touchLogCount++; Log("  toque type=%d idx=%d x=%d y=%d", type, idx, x, y); }
+    bool down = (type == 2), up = (type == 1 || type == 4);
+    if (idx == 0 && g_enabled) {
+        float s = g_scale;
+        // Rect del botón MA del último cuadro (104*s, arriba a la derecha).
+        bool inBtn = g_lastW > 0 && (float)x >= g_lastW - 116.0f * s && (float)x <= g_lastW - 12.0f * s &&
+                     (float)y >= 96.0f * s && (float)y <= 200.0f * s;
+        bool inPanel = g_panelOpen && g_panelW > 0 &&
+                       (float)x >= g_panelX && (float)x <= g_panelX + g_panelW &&
+                       (float)y >= g_panelY && (float)y <= g_panelY + g_panelH;
+        if (down) g_touchOwned = inBtn || inPanel;
+        if (g_touchOwned) {
+            std::lock_guard<std::mutex> lk(g_inMtx);
+            if (g_evs.size() < 128) {
+                if (down) { g_evs.push_back({0, (float)x, (float)y}); g_evs.push_back({1, 0, 0}); }
+                else if (up) { g_evs.push_back({0, (float)x, (float)y}); g_evs.push_back({2, 0, 0}); }
+                else g_evs.push_back({0, (float)x, (float)y});
+            }
+            if (up) g_touchOwned = false;
+            return 0;  // consumido por el botón/panel: el juego no lo ve
+        }
+        if (up) g_touchOwned = false;
     }
-    // Panel abierto: los toques NO llegan al juego (sus botones no se pueden
-    // pulsar por debajo del panel). PERO las liberaciones (type 2) SI pasan:
-    // el toque que abrio el panel llego al juego como pulsacion y su
-    // liberacion debe llegar tambien (leccion del menu anterior: las liberaciones siempre pasan). Una liberacion
-    // sola no activa ningun boton nativo.
-    if (g_panelOpen && type != 2) return 0;
+    // Panel abierto: los toques que no son del panel tampoco llegan al
+    // juego (sus botones no se pueden pulsar por debajo del panel). PERO
+    // las liberaciones (type 1/4) SI pasan: el toque que abrió el panel
+    // llegó al juego como pulsación y su liberación debe llegar también.
+    if (g_panelOpen && !up) return 0;
     return Touch_orig ? Touch_orig(type, idx, x, y) : 0;
 }
 
 // ---- UI: boton flotante "MA" + panel ----
 static void DrawFloatingButton(float W, float H) {
-    if (!g_enabled || !g_inGame) return;
+    // v0.1.1: ya no depende de g_inGame (el tick puede no correr en pausa
+    // o al cargar y el botón desaparecía). Solo se oculta cargando.
+    if (!g_enabled || (g_loadingActive && *g_loadingActive)) return;
     // Esquina superior derecha, bajo la franja del HUD (dinero/reloj) para no
     // tapar el minimapa (arriba a la izquierda) ni los botones del juego.
+    // v0.1.1: botón más grande (104*s) para que se pueda tocar bien.
     float s = g_scale;
-    ImGui::SetNextWindowPos(ImVec2(W - 84.0f * s, 96.0f * s));
-    ImGui::SetNextWindowSize(ImVec2(72.0f * s, 72.0f * s));
+    ImGui::SetNextWindowPos(ImVec2(W - 116.0f * s, 96.0f * s));
+    ImGui::SetNextWindowSize(ImVec2(104.0f * s, 104.0f * s));
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground;
@@ -638,10 +672,10 @@ static void DrawFloatingButton(float W, float H) {
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.0f, 120.0f / 255.0f, 230.0f / 255.0f, 0.95f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 36.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 52.0f * s);
     ImGui::Begin("MAFloat", nullptr, flags);
     if (g_fontUI) ImGui::PushFont(g_fontUI);
-    if (ImGui::Button(g_panelOpen ? "MA x" : "MA", ImVec2(72.0f * s, 72.0f * s))) {
+    if (ImGui::Button(g_panelOpen ? "MA x" : "MA", ImVec2(104.0f * s, 104.0f * s))) {
         g_panelOpen = !g_panelOpen;
         Log("  boton MA: panel %s", g_panelOpen ? "abierto (juego en pausa)" : "cerrado (juego reanudado)");
         if (!g_panelOpen && g_userPause) *g_userPause = 0;  // reanudar ya, sin esperar al tick
@@ -659,11 +693,15 @@ static void ToggleRow(const char* label, bool state, bool can, PKind toggleKind)
 }
 
 static void DrawPanel(float W, float H) {
-    if (!g_enabled || !g_panelOpen || !g_inGame) return;
+    // v0.1.1: ya no depende de g_inGame (mismo motivo que el botón MA).
+    if (!g_enabled || !g_panelOpen || (g_loadingActive && *g_loadingActive)) return;
     float s = g_scale;
-    float panelW = fminf(620.0f * s, W * 0.72f);
-    ImGui::SetNextWindowPos(ImVec2(W * 0.04f, H * 0.07f));
-    ImGui::SetNextWindowSize(ImVec2(panelW, H * 0.86f));
+    // v0.1.1: panel más ancho y más alto, con scroll si el contenido no cabe.
+    float panelW = fminf(760.0f * s, W * 0.86f);
+    float panelH = H * 0.92f;
+    g_panelX = W * 0.04f; g_panelY = H * 0.04f; g_panelW = panelW; g_panelH = panelH;
+    ImGui::SetNextWindowPos(ImVec2(g_panelX, g_panelY));
+    ImGui::SetNextWindowSize(ImVec2(panelW, panelH));
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.05f, 0.10f, 0.94f));
@@ -671,14 +709,14 @@ static void DrawPanel(float W, float H) {
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.0f, 120.0f / 255.0f, 230.0f / 255.0f, 0.75f));
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.0f, 120.0f / 255.0f, 230.0f / 255.0f, 0.9f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.95f, 0.95f, 1.0f));
-    ImGui::Begin("MA Trainer - v0.1.0-beta", nullptr, flags);
-    if (ImGui::Button("Cerrar [X]")) {
+    ImGui::Begin("MA Trainer - v0.1.1-beta", nullptr, flags);
+    if (ImGui::Button("Cerrar [X]", ImVec2(-1, 56.0f * s))) {
         g_panelOpen = false;
         if (g_userPause) *g_userPause = 0;
         Log("  panel cerrado (juego reanudado)");
     }
     ImGui::SameLine();
-    ImGui::Text("MA Trainer 7.0 - v0.1.0-beta");
+    ImGui::Text("MA Trainer 7.0 - v0.1.1-beta");
     ImGui::Separator();
 
     // ---- Personaje ----
@@ -824,7 +862,7 @@ static void DrawPanel(float W, float H) {
     }
 
     ImGui::Separator();
-    ImGui::TextDisabled("MA Trainer 7.0 de M. Akmarullah - v0.1.0-beta por Hunter09");
+    ImGui::TextDisabled("MA Trainer 7.0 de M. Akmarullah - v0.1.1-beta por Hunter09");
     ImGui::TextDisabled("Log: MATrainer/MATrainerLog.txt");
     ImGui::End();
     ImGui::PopStyleColor(5);
@@ -840,7 +878,9 @@ static EGLBoolean Swap_hook(EGLDisplay dpy, EGLSurface surf) {
         if (!g_inited) {
             // No iniciar mientras carga la partida (patron VHudRadio v2.48).
             if (g_loadingActive && *g_loadingActive) goto swap;
-            g_scale = fminf(fmaxf(fminf((float)w / 1280.0f, (float)h / 720.0f), 1.0f), 1.8f);
+            // v0.1.1: escala mínima 1.5 (antes 1.0: la letra quedaba chiquita
+            // en el teléfono) y tope 2.2.
+            g_scale = fminf(fmaxf(fminf((float)w / 1280.0f, (float)h / 720.0f), 1.5f), 2.2f);
             ImGui::CreateContext();
             ImGuiIO& io = ImGui::GetIO();
             io.IniFilename = nullptr; io.LogFilename = nullptr;
@@ -850,10 +890,10 @@ static EGLBoolean Swap_hook(EGLDisplay dpy, EGLSurface surf) {
             io.Fonts->AddFontDefault();
             const char* titlePath = nullptr;
             for (const char* fp : {"/system/fonts/RobotoCondensed-Bold.ttf", "/system/fonts/Roboto-Bold.ttf", "/system/fonts/DroidSans-Bold.ttf"}) {
-                g_fontTitle = io.Fonts->AddFontFromFileTTF(fp, 64.0f * g_scale, nullptr, kGlyphRanges);
+                g_fontTitle = io.Fonts->AddFontFromFileTTF(fp, 72.0f * g_scale, nullptr, kGlyphRanges);
                 if (g_fontTitle) { titlePath = fp; Log("  fuente del titulo: %s (escala %.2f)", fp, g_scale); break; }
             }
-            if (titlePath) g_fontUI = io.Fonts->AddFontFromFileTTF(titlePath, 30.0f * g_scale, nullptr, kGlyphRanges);
+            if (titlePath) g_fontUI = io.Fonts->AddFontFromFileTTF(titlePath, 36.0f * g_scale, nullptr, kGlyphRanges);
             if (!ImGui_ImplOpenGL3_Init(nullptr)) { Log("  !! ImGui_ImplOpenGL3_Init fallo"); g_failed = true; goto swap; }
             g_inited = true;
             Log("  ImGui listo (%.0fx%.0f)", (float)w, (float)h);
@@ -864,11 +904,15 @@ static EGLBoolean Swap_hook(EGLDisplay dpy, EGLSurface surf) {
         float dt = std::chrono::duration<float>(now - last).count(); last = now;
         io.DeltaTime = dt > 0.0001f ? dt : 1.0f / 60.0f;
         io.DisplaySize = ImVec2((float)w, (float)h);
+        g_lastW = (float)w; g_lastH = (float)h;
+        // Eventos de toque -> ratón de ImGui (patrón ARCX/VHudRadio):
+        // kind 0 = posición, 1 = pulsar, 2 = soltar (con su posición).
+        // Al soltar, el ratón se limpia para que no quede un botón "pulsado".
         std::vector<TouchEv> evs; { std::lock_guard<std::mutex> lk(g_inMtx); evs.swap(g_evs); }
         for (size_t i = 0; i < evs.size(); i++) {
-            if (evs[i].kind == 1) io.AddMouseButtonEvent(0, true);
-            else if (evs[i].kind == 2) io.AddMouseButtonEvent(0, false);
-            io.AddMousePosEvent(evs[i].x, evs[i].y);
+            if (evs[i].kind == 0) io.AddMousePosEvent(evs[i].x, evs[i].y);
+            else if (evs[i].kind == 1) io.AddMouseButtonEvent(0, true);
+            else if (evs[i].kind == 2) { io.AddMousePosEvent(evs[i].x, evs[i].y); io.AddMouseButtonEvent(0, false); io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); }
         }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui::NewFrame();
